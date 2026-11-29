@@ -536,8 +536,47 @@ run_cpu_governor() {
     echo -e "  ${DIM}bc250-detect / bc250-apply are on ${REAL_USER}'s PATH at ${user_bin}${RESET}\n"
 }
 
+# Earlier versions of this toolkit installed a systemd-based core unlock:
+# bc250-unlock.service, which runs /usr/local/libexec/bc250-core-unlock/
+# try-unlock-bc250.sh at every boot. That script runs
+# `systemctl stop cyan-skillfish-governor-smu` while the governor's boot start
+# job is still pending, which cancels the job, so the governor intermittently
+# never starts. Current versions don't install it, so remove it wherever it was
+# left behind. The unit is only touched if it actually runs that script, so an
+# unrelated unit with the same name is left alone.
+bc250_remove_legacy_core_unlock_service() {
+    local unit="/etc/systemd/system/bc250-unlock.service"
+    local dir="/usr/local/libexec/bc250-core-unlock"
+    local unit_is_legacy=0
+
+    [[ -f "$unit" ]] && grep -q 'try-unlock-bc250.sh' "$unit" && unit_is_legacy=1
+    [[ "$unit_is_legacy" -eq 1 || -d "$dir" ]] || return 0
+
+    print_info "Found the old core-unlock boot service left by earlier toolkit versions."
+    print_info "It stops the GPU governor at boot, so the governor sometimes never starts."
+    print_info "If it is what unlocks your CPU cores, removing it means a cold boot comes up"
+    print_info "with 6 cores until you use CPU Cores Unlock > Step 2: Make Permanent."
+    if ! confirm "Remove the old service and its files?"; then
+        print_info "Skipped — the GPU governor may fail to start on some boots."
+        return 0
+    fi
+
+    if [[ "$unit_is_legacy" -eq 1 ]]; then
+        # --now so a copy that already ran this boot doesn't linger loaded
+        systemctl disable --now bc250-unlock.service >/dev/null 2>&1 || true
+        rm -f "$unit"
+    fi
+    rm -rf "$dir"
+    systemctl daemon-reload
+    print_success "Old core-unlock service removed."
+}
+
 run_gpu_governor() {
     print_step "03" "Installing GPU Governor"
+
+    # Runs before the already-installed check below on purpose: the systems
+    # that need this cleanup already have the governor installed.
+    bc250_remove_legacy_core_unlock_service || true
 
     if systemctl is-enabled cyan-skillfish-governor-smu.service &>/dev/null || \
        pacman -Qq cyan-skillfish-governor-smu &>/dev/null; then
@@ -1333,6 +1372,585 @@ run_patch_bc250_gpu_config_modified_bios() {
     fi
 }
 
+# ==============================================================================
+# BC-250 EMULATORS (MastaG/bc250-emulators)
+# ==============================================================================
+
+BC250_EMU_REPO_NAME="bc250-emulators"
+BC250_EMU_REPO_SERVER="https://github.com/MastaG/bc250-emulators/releases/download/repo"
+EMU_KYTY_PKG="kytyps5-native-git"
+EMU_KYTY_SERVICE="kyty-lodhw.service"
+EMU_KYTY_SOCKET="/run/kyty-lodhw.sock"
+# 14 GiB of GTT, in 4 KiB pages — required by KytyPS5 per the repo README
+EMU_KYTY_TTM_PAGES="3670016"
+EMU_KYTY_AMDGPU_PARAMS=("amdgpu.sched_policy=2" "amdgpu.vm_update_mode=0" "amdgpu.cwsr_enable=0")
+EMU_KYTY_EOP_PARAM="amdgpu.bc250_gfx_eop_events=2"
+
+bc250_emu_repo_configured() {
+    grep -q "^\[${BC250_EMU_REPO_NAME}\]" "$PACMAN_CONF" 2>/dev/null
+}
+
+bc250_emu_repo_require() {
+    if ! bc250_emu_repo_configured; then
+        print_error "[$BC250_EMU_REPO_NAME] repository is not configured — run 'Install Repo' first (BC-250 Emulators > option 1)."
+        return 1
+    fi
+    return 0
+}
+
+emu_user_home() {
+    getent passwd "$REAL_USER" | cut -d: -f6
+}
+
+emu_kyty_hdr_file() {
+    printf '%s/.config/KytyPS5-Native/hdr' "$(emu_user_home)"
+}
+
+emu_kyty_service_exists() {
+    [[ -n "$(systemctl list-unit-files --no-legend "$EMU_KYTY_SERVICE" 2>/dev/null)" ]]
+}
+
+emu_user_in_render() {
+    id -nG "$REAL_USER" 2>/dev/null | tr ' ' '\n' | grep -qx render
+}
+
+# Prints the current value of a kernel cmdline param in the bootloader config,
+# or nothing if it isn't set. $1 = config file, $2 = param name (e.g. ttm.pages_limit)
+emu_cmdline_get_param() {
+    local conf="$1" key_re="${2//./\\.}"
+    grep -oE "(^|[ \"])${key_re}=[^ \"]*" "$conf" 2>/dev/null | head -1 | sed -E 's/^[ "]//' | cut -d= -f2-
+}
+
+# Sets key=value on the bootloader cmdline, replacing any existing value for
+# that key rather than appending a duplicate. $1 = config, $2 = "key=value"
+emu_cmdline_set_param() {
+    local conf="$1" kv="$2"
+    local key="${kv%%=*}" value="${kv#*=}"
+    local key_re="${key//./\\.}"
+    local cmdline_var_esc
+    cmdline_var_esc="$(bootloader_cmdline_var_escaped)"
+    if grep -qE "(^|[ \"])${key_re}=" "$conf"; then
+        sed -i -E "s/(^|[ \"])${key_re}=[^ \"]*/\1${key}=${value}/g" "$conf"
+    else
+        sed -i "/^${cmdline_var_esc}/ s/\"$/ ${key}=${value}\"/" "$conf"
+    fi
+}
+
+# Removes every occurrence of a cmdline param (any value). $1 = config, $2 = key
+emu_cmdline_remove_param() {
+    local conf="$1" key_re="${2//./\\.}"
+    sed -i -E "s/ ${key_re}=[^ \"]*//g" "$conf"
+}
+
+# Regenerates the boot config after cmdline changes. The KytyPS5 README calls
+# for limine-mkinitcpio on Limine systems, so prefer that when it exists;
+# otherwise fall back to the toolkit's normal bootloader update.
+emu_regenerate_boot_config() {
+    if [[ "$(detect_bootloader)" == "limine" ]] && command -v limine-mkinitcpio &>/dev/null; then
+        print_info "Regenerating Limine boot entries with limine-mkinitcpio..."
+        limine-mkinitcpio || return 1
+        cpu_unlock_efi_pin_first_in_boot_order
+    else
+        bootloader_update
+    fi
+}
+
+bc250_emu_warn() {
+    echo ""
+    echo -e "  ${BOLD}${RED}⚠  WARNING: UNSIGNED THIRD-PARTY PACMAN REPOSITORY${RESET}"
+    echo ""
+    echo -e "  ${WHITE}This adds a third-party pacman repository (MastaG/bc250-emulators)"
+    echo -e "  to $PACMAN_CONF, providing BC-250-tuned builds of the Lichii (Switch 2)"
+    echo -e "  and KytyPS5-Native (PS5) emulators."
+    echo ""
+    echo -e "  This repository is UNSIGNED (SigLevel = Optional TrustAll) — packages"
+    echo -e "  are not cryptographically verified beyond normal HTTPS/GitHub trust."
+    echo -e "  Only proceed if you trust this project and its build pipeline.${RESET}"
+    echo ""
+    echo -e "  ${DIM}Type ${RESET}${BOLD}${YELLOW}yes${RESET}${DIM} to continue, or press Enter to cancel.${RESET}"
+    echo ""
+    read -rp "  → " bc250_emu_ack
+    [[ "${bc250_emu_ack,,}" == "yes" ]]
+}
+
+run_install_bc250_emu_repo() {
+    print_step "EM-1" "Install Repo (MastaG's BC-250 emulators repo)"
+
+    if bc250_emu_repo_configured; then
+        print_info "[$BC250_EMU_REPO_NAME] repository is already configured — skipping."
+        return 0
+    fi
+
+    bc250_emu_warn || { print_info "Cancelled."; return 0; }
+
+    print_info "Adding [$BC250_EMU_REPO_NAME] repository to $PACMAN_CONF..."
+    if [[ ! -f "${PACMAN_CONF}.bak" ]]; then
+        print_info "Creating original backup at ${PACMAN_CONF}.bak ..."
+        cp "$PACMAN_CONF" "${PACMAN_CONF}.bak"
+    fi
+    # Same placement as the kernel repo: above the first real repo section so
+    # a same-named stock package can't shadow ours.
+    local repo_block insert_line
+    repo_block="$(printf '[%s]\nSigLevel = Optional TrustAll\nServer = %s\n' \
+        "$BC250_EMU_REPO_NAME" "$BC250_EMU_REPO_SERVER")"
+    insert_line="$(awk '/^\[options\]/{o=1;next} o && /^\[/{print NR; exit} !o && /^\[/{print NR; exit}' "$PACMAN_CONF")"
+    if [[ -n "$insert_line" ]]; then
+        awk -v line="$insert_line" -v block="$repo_block" \
+            'NR==line{printf "%s\n\n", block} {print}' "$PACMAN_CONF" > "${PACMAN_CONF}.tmp" \
+            && mv "${PACMAN_CONF}.tmp" "$PACMAN_CONF"
+    else
+        {
+            echo ""
+            printf '%s' "$repo_block"
+        } >> "$PACMAN_CONF"
+    fi
+
+    print_info "Refreshing pacman databases..."
+    if ! pacman -Syy; then
+        print_error "Failed to refresh pacman databases — check the output above."
+        return 1
+    fi
+
+    print_success "[$BC250_EMU_REPO_NAME] repository installed."
+}
+
+# $1 = step label, $2 = package, $3 = human-readable name
+emu_install_pkg() {
+    local step="$1" pkg="$2" label="$3"
+    print_step "$step" "Install $label ($pkg)"
+
+    bc250_emu_repo_require || return 1
+
+    if pacman -Qq "$pkg" &>/dev/null; then
+        print_info "$pkg is already installed — skipping."
+        return 0
+    fi
+
+    print_info "Refreshing pacman databases..."
+    if ! pacman -Syy; then
+        print_error "Failed to refresh pacman databases — check the output above."
+        return 1
+    fi
+
+    print_info "Installing $pkg..."
+    if ! pacman -S --needed --noconfirm "$pkg"; then
+        print_error "Failed to install $pkg — check the output above."
+        return 1
+    fi
+
+    print_success "$label installed."
+}
+
+run_install_emu_lichii()        { emu_install_pkg "EM-2" "lichii"        "Lichii"; }
+run_install_emu_lichii_bc250()  { emu_install_pkg "EM-3" "lichii-bc250"  "Lichii BC-250 Fork"; }
+
+run_install_emu_kytyps5() {
+    emu_install_pkg "EM-4" "$EMU_KYTY_PKG" "KytyPS5-Native" || return 1
+    echo -e "  ${DIM}Installing the package changes nothing on your system — run${RESET}"
+    echo -e "  ${DIM}'Configure KytyPS5' next, or large games will stall while loading.${RESET}\n"
+}
+
+run_configure_kytyps5() {
+    print_step "EM-5" "Configure KytyPS5"
+
+    if ! pacman -Qq "$EMU_KYTY_PKG" &>/dev/null; then
+        print_error "$EMU_KYTY_PKG is not installed — run 'Install KytyPS5-Native' first (option 4)."
+        return 1
+    fi
+
+    local CONF
+    CONF="$(bootloader_conf)"
+    if [[ -z "$CONF" ]] || [[ ! -f "$CONF" ]]; then
+        print_error "Bootloader config not found. Supported: Limine, GRUB."
+        return 1
+    fi
+
+    # --- Step 1: VRAM check ---
+    echo ""
+    print_section "Step 1/4  VRAM check"
+    local vram_file vram_total=""
+    for vram_file in /sys/class/drm/card[0-9]*/device/mem_info_vram_total; do
+        [[ -r "$vram_file" ]] || continue
+        vram_total="$(cat "$vram_file" 2>/dev/null)"
+        [[ -n "$vram_total" ]] && break
+    done
+    if [[ -z "$vram_total" ]]; then
+        print_info "Could not read mem_info_vram_total — VRAM size unknown."
+        print_info "KytyPS5 expects a 512 MB VRAM split (see Initial Setup > BC-250 Memory Config)."
+    elif [[ "$vram_total" == "536870912" ]]; then
+        print_info "mem_info_vram_total: $vram_total (512 MB) ${GREEN}✔${RESET}"
+    else
+        print_info "mem_info_vram_total: $vram_total ($(( vram_total / 1024 / 1024 )) MB) ${YELLOW}⚠${RESET}"
+        echo -e "  ${YELLOW}KytyPS5 expects a 512 MB VRAM split. Set it in the modded BIOS${RESET}"
+        echo -e "  ${YELLOW}(Chipset > GFX Configuration > UMA Frame Buffer Size > 512M) or via${RESET}"
+        echo -e "  ${YELLOW}Initial Setup > BC-250 Memory Config > Set VRAM Size (512), then reboot.${RESET}"
+        if ! confirm "Continue configuring anyway?"; then
+            print_info "Cancelled."
+            return 0
+        fi
+    fi
+
+    # --- Step 2: Kernel parameters ---
+    echo ""
+    print_section "Step 2/4  Kernel parameters"
+    local cmdline_changed=0 existing
+
+    if [[ ! -f "${CONF}.bak" ]]; then
+        print_info "Creating original backup at ${CONF}.bak ..."
+        cp "$CONF" "${CONF}.bak"
+    fi
+
+    existing="$(emu_cmdline_get_param "$CONF" ttm.pages_limit)"
+    if [[ "$existing" == "$EMU_KYTY_TTM_PAGES" ]]; then
+        print_info "Required: ttm.pages_limit=$EMU_KYTY_TTM_PAGES already set ${GREEN}✔${RESET}"
+    else
+        print_info "Required: ttm.pages_limit=$EMU_KYTY_TTM_PAGES (~14 GiB GTT)"
+        [[ -n "$existing" ]] && print_info "Currently set to ttm.pages_limit=$existing (~$(ttm_pages_to_gb "$existing")GB) — this replaces it."
+        if confirm "Add/update ttm.pages_limit?"; then
+            emu_cmdline_set_param "$CONF" "ttm.pages_limit=$EMU_KYTY_TTM_PAGES"
+            cmdline_changed=1
+        else
+            print_info "Skipped — large games may stall while loading without it."
+        fi
+    fi
+
+    local p all_set=1
+    for p in "${EMU_KYTY_AMDGPU_PARAMS[@]}"; do
+        [[ "$(emu_cmdline_get_param "$CONF" "${p%%=*}")" == "${p#*=}" ]] || all_set=0
+    done
+    if [[ "$all_set" -eq 1 ]]; then
+        print_info "Recommended: ${EMU_KYTY_AMDGPU_PARAMS[*]} already set ${GREEN}✔${RESET}"
+    else
+        echo ""
+        print_info "Recommended: ${EMU_KYTY_AMDGPU_PARAMS[*]}"
+        echo -e "  ${YELLOW}⚠  These affect the whole system, not just KytyPS5, and may slow other games.${RESET}"
+        if confirm "Add them?"; then
+            for p in "${EMU_KYTY_AMDGPU_PARAMS[@]}"; do
+                emu_cmdline_set_param "$CONF" "$p"
+            done
+            cmdline_changed=1
+        fi
+    fi
+
+    if bc250_kernel_variant_installed; then
+        if [[ "$(emu_cmdline_get_param "$CONF" "${EMU_KYTY_EOP_PARAM%%=*}")" == "${EMU_KYTY_EOP_PARAM#*=}" ]]; then
+            print_info "Optional: $EMU_KYTY_EOP_PARAM already set ${GREEN}✔${RESET}"
+        else
+            echo ""
+            print_info "Optional (untested): $EMU_KYTY_EOP_PARAM"
+            echo -e "  ${DIM}Requires the 0024-bc250-kfd-eop-events kernel patch. Leave this off unless you know you want it.${RESET}"
+            if confirm "Add it?"; then
+                emu_cmdline_set_param "$CONF" "$EMU_KYTY_EOP_PARAM"
+                cmdline_changed=1
+            fi
+        fi
+    fi
+
+    if [[ "$cmdline_changed" -eq 1 ]]; then
+        if ! emu_regenerate_boot_config; then
+            print_error "Boot config regeneration failed — kernel parameters won't apply until it's fixed."
+        fi
+    fi
+
+    # --- Step 3: GPU helper access ---
+    echo ""
+    print_section "Step 3/4  GPU helper access"
+    local in_render=0 svc_enabled=0
+    emu_user_in_render && in_render=1
+    systemctl is-enabled --quiet "$EMU_KYTY_SERVICE" 2>/dev/null && svc_enabled=1
+
+    if [[ "$in_render" -eq 1 && "$svc_enabled" -eq 1 ]]; then
+        print_info "$REAL_USER is in 'render' and $EMU_KYTY_SERVICE is enabled ${GREEN}✔${RESET}"
+    elif ! emu_kyty_service_exists; then
+        print_error "$EMU_KYTY_SERVICE not found — it should ship with $EMU_KYTY_PKG. Try reinstalling the package."
+    else
+        echo -e "  ${YELLOW}⚠  kyty-lodhw gives members of the 'render' group real GPU register access.${RESET}"
+        echo -e "  ${YELLOW}   Only add trusted accounts.${RESET}"
+        if confirm "Add $REAL_USER to 'render' and enable $EMU_KYTY_SERVICE?"; then
+            if [[ "$in_render" -eq 0 ]]; then
+                usermod -aG render "$REAL_USER" || print_error "Failed to add $REAL_USER to 'render'."
+            fi
+            if ! systemctl enable --now "$EMU_KYTY_SERVICE"; then
+                print_error "Failed to enable $EMU_KYTY_SERVICE — check: journalctl -u $EMU_KYTY_SERVICE"
+            fi
+        else
+            print_info "Skipped — KytyPS5 needs the GPU helper to run games."
+        fi
+    fi
+
+    # --- Step 4: Verify ---
+    echo ""
+    print_section "Step 4/4  Verify"
+    if systemctl is-active --quiet "$EMU_KYTY_SERVICE" 2>/dev/null; then
+        print_info "$EMU_KYTY_SERVICE: active ${GREEN}✔${RESET}"
+    else
+        print_info "$EMU_KYTY_SERVICE: $(systemctl is-active "$EMU_KYTY_SERVICE" 2>/dev/null || echo inactive) ${RED}✘${RESET}"
+    fi
+    if [[ -S "$EMU_KYTY_SOCKET" ]]; then
+        local sock_owner
+        sock_owner="$(stat -c '%U:%G' "$EMU_KYTY_SOCKET" 2>/dev/null)"
+        if [[ "$sock_owner" == "root:render" ]]; then
+            print_info "$EMU_KYTY_SOCKET: $sock_owner ${GREEN}✔${RESET}"
+        else
+            print_info "$EMU_KYTY_SOCKET: $sock_owner ${YELLOW}⚠ (expected root:render)${RESET}"
+        fi
+    else
+        print_info "$EMU_KYTY_SOCKET: not present ${RED}✘${RESET}"
+    fi
+    if emu_user_in_render; then
+        print_info "$REAL_USER in render group: yes ${DIM}(takes effect after logout/login)${RESET}"
+    else
+        print_info "$REAL_USER in render group: no ${RED}✘${RESET}"
+    fi
+
+    print_success "KytyPS5 configuration finished."
+    echo -e "  ${BOLD}${YELLOW}Log out and back in, then reboot to apply the kernel parameters.${RESET}"
+    echo -e "  ${DIM}After reboot, verify with: cat /proc/cmdline${RESET}\n"
+}
+
+run_toggle_kytyps5_hdr() {
+    print_step "EM-6" "Toggle KytyPS5 HDR"
+
+    local hdr_file
+    hdr_file="$(emu_kyty_hdr_file)"
+
+    if [[ -f "$hdr_file" ]]; then
+        print_info "HDR is currently ${GREEN}ON${RESET} for Steam-launched KytyPS5 games."
+        if confirm "Turn HDR OFF?"; then
+            rm -f "$hdr_file"
+            print_success "HDR disabled ($hdr_file removed)."
+        else
+            print_info "No changes made."
+        fi
+    else
+        print_info "HDR is currently ${DIM}OFF${RESET} for Steam-launched KytyPS5 games."
+        if confirm "Turn HDR ON?"; then
+            if sudo -u "$REAL_USER" mkdir -p "$(dirname "$hdr_file")" && sudo -u "$REAL_USER" touch "$hdr_file"; then
+                print_success "HDR enabled ($hdr_file created)."
+            else
+                print_error "Failed to create $hdr_file."
+                return 1
+            fi
+        else
+            print_info "No changes made."
+        fi
+    fi
+}
+
+show_emulators_menu() {
+    print_banner
+    print_section "BC-250 Emulators (MastaG/bc250-emulators)"
+    echo -e "  ${DIM}BC-250-tuned emulator builds — unsigned repo.${RESET}\n"
+    print_section "Prerequisite"
+    print_item "1" "Install Repo"               "Adds [$BC250_EMU_REPO_NAME] to pacman.conf"
+    echo ""
+    print_section "Emulators"
+    print_item "2" "Install Lichii"             "Switch 2 emulator (lichii)"
+    print_item "3" "Install Lichii BC-250 Fork" "Can coexist with lichii (lichii-bc250)"
+    print_item "4" "Install KytyPS5-Native"     "PS5 emulator ($EMU_KYTY_PKG)"
+    echo ""
+    print_section "KytyPS5 Setup"
+    print_item "5" "Configure KytyPS5"          "Kernel params, render group, GPU helper — reboot required"
+    print_item "6" "Toggle HDR"                 "Turn HDR on/off for Steam-launched games"
+    echo ""
+    print_item "0" "Back" ""
+    echo ""
+    echo -e "  ${BOLD}${CYAN}═════════════════════════════════════════════════════════════════════${RESET}"
+}
+
+run_emulators_menu() {
+    while true; do
+        show_emulators_menu
+        read -rp "$(echo -e "  ${BOLD}${WHITE}Enter selection:${RESET} ")" em_choice
+
+        case "${em_choice^^}" in
+            1) run_install_bc250_emu_repo;    press_enter ;;
+            2) run_install_emu_lichii;        press_enter ;;
+            3) run_install_emu_lichii_bc250;  press_enter ;;
+            4) run_install_emu_kytyps5;       press_enter ;;
+            5) run_configure_kytyps5;         press_enter ;;
+            6) run_toggle_kytyps5_hdr;        press_enter ;;
+            0) return 0 ;;
+            *)
+                print_error "Invalid selection: '$em_choice'"
+                sleep 1
+                ;;
+        esac
+    done
+}
+
+# ---- Revert: BC-250 Emulators ----
+
+run_revert_bc250_emu_repo() {
+    print_step "REM-1" "Revert Repo (remove [$BC250_EMU_REPO_NAME])"
+
+    if ! bc250_emu_repo_configured; then
+        print_info "[$BC250_EMU_REPO_NAME] repository is not configured — nothing to revert."
+        return 0
+    fi
+
+    local pkg any_installed=0
+    for pkg in lichii lichii-bc250 "$EMU_KYTY_PKG"; do
+        pacman -Qq "$pkg" &>/dev/null && any_installed=1
+    done
+    if [[ "$any_installed" -eq 1 ]]; then
+        echo ""
+        echo -e "  ${BOLD}${YELLOW}⚠  Emulator packages from this repo are still installed.${RESET}"
+        echo -e "  ${WHITE}Removing the repo won't uninstall them, but they'll stop receiving updates.${RESET}"
+        echo ""
+    fi
+
+    if ! confirm "Remove the [$BC250_EMU_REPO_NAME] repository from $PACMAN_CONF?"; then
+        print_info "Cancelled."
+        return 0
+    fi
+
+    print_info "Removing [$BC250_EMU_REPO_NAME] repository from $PACMAN_CONF..."
+    sed -i "/^\[${BC250_EMU_REPO_NAME}\]$/,+2d" "$PACMAN_CONF"
+    print_info "Refreshing pacman databases..."
+    pacman -Syy || true
+
+    print_success "[$BC250_EMU_REPO_NAME] repository removed."
+}
+
+# $1 = step label, $2 = package, $3 = human-readable name
+emu_remove_pkg() {
+    local step="$1" pkg="$2" label="$3"
+    print_step "$step" "Revert $label ($pkg)"
+
+    if ! pacman -Qq "$pkg" &>/dev/null; then
+        print_info "$pkg is not installed — nothing to revert."
+        return 0
+    fi
+
+    if ! confirm "Remove $pkg?"; then
+        print_info "Cancelled."
+        return 0
+    fi
+
+    print_info "Removing $pkg..."
+    if ! pacman -Rs --noconfirm "$pkg"; then
+        print_error "Failed to remove $pkg — check the output above."
+        return 1
+    fi
+
+    print_success "$label removed."
+}
+
+run_revert_emu_lichii()        { emu_remove_pkg "REM-2" "lichii"        "Lichii"; }
+run_revert_emu_lichii_bc250()  { emu_remove_pkg "REM-3" "lichii-bc250"  "Lichii BC-250 Fork"; }
+
+run_revert_emu_kytyps5() {
+    if pacman -Qq "$EMU_KYTY_PKG" &>/dev/null && systemctl is-enabled --quiet "$EMU_KYTY_SERVICE" 2>/dev/null; then
+        print_info "Disabling $EMU_KYTY_SERVICE before removing the package..."
+        systemctl disable --now "$EMU_KYTY_SERVICE" 2>/dev/null || true
+    fi
+    emu_remove_pkg "REM-4" "$EMU_KYTY_PKG" "KytyPS5-Native"
+}
+
+run_revert_kytyps5_setup() {
+    print_step "REM-5" "Revert KytyPS5 Setup"
+
+    local CONF cmdline_changed=0 p
+    CONF="$(bootloader_conf)"
+
+    if [[ -n "$CONF" && -f "$CONF" ]]; then
+        # amdgpu params (only the exact values Configure KytyPS5 sets)
+        local -a present=()
+        for p in "${EMU_KYTY_AMDGPU_PARAMS[@]}" "$EMU_KYTY_EOP_PARAM"; do
+            [[ "$(emu_cmdline_get_param "$CONF" "${p%%=*}")" == "${p#*=}" ]] && present+=("$p")
+        done
+        if [[ "${#present[@]}" -gt 0 ]]; then
+            print_info "Found: ${present[*]}"
+            if confirm "Remove these amdgpu kernel parameters?"; then
+                for p in "${present[@]}"; do
+                    emu_cmdline_remove_param "$CONF" "${p%%=*}"
+                done
+                cmdline_changed=1
+            fi
+        else
+            print_info "No KytyPS5 amdgpu kernel parameters found — skipping."
+        fi
+
+        # ttm.pages_limit — shared with Memory Config > Set Dynamic VRAM Ceiling
+        if [[ "$(emu_cmdline_get_param "$CONF" ttm.pages_limit)" == "$EMU_KYTY_TTM_PAGES" ]]; then
+            echo ""
+            print_info "Found: ttm.pages_limit=$EMU_KYTY_TTM_PAGES (~14 GiB)"
+            echo -e "  ${DIM}The Dynamic VRAM Ceiling feature uses this same parameter. Keep it if you set it for other games too.${RESET}"
+            if confirm "Remove ttm.pages_limit?"; then
+                emu_cmdline_remove_param "$CONF" ttm.pages_limit
+                cmdline_changed=1
+            fi
+        fi
+    else
+        print_error "Bootloader config not found — skipping kernel parameters."
+    fi
+
+    if [[ "$cmdline_changed" -eq 1 ]]; then
+        emu_regenerate_boot_config || print_error "Boot config regeneration failed — boot menu may need manual attention."
+    fi
+
+    # GPU helper service
+    echo ""
+    if systemctl is-enabled --quiet "$EMU_KYTY_SERVICE" 2>/dev/null || \
+       systemctl is-active --quiet "$EMU_KYTY_SERVICE" 2>/dev/null; then
+        if confirm "Stop and disable $EMU_KYTY_SERVICE?"; then
+            systemctl disable --now "$EMU_KYTY_SERVICE" 2>/dev/null || print_error "Failed to disable $EMU_KYTY_SERVICE."
+        fi
+    else
+        print_info "$EMU_KYTY_SERVICE is not enabled — skipping."
+    fi
+
+    # render group
+    echo ""
+    if emu_user_in_render; then
+        echo -e "  ${DIM}Other software (e.g. ROCm/compute tools) may also rely on 'render' membership.${RESET}"
+        if confirm "Remove $REAL_USER from the 'render' group?"; then
+            gpasswd -d "$REAL_USER" render || print_error "Failed to remove $REAL_USER from 'render'."
+        fi
+    else
+        print_info "$REAL_USER is not in 'render' — skipping."
+    fi
+
+    print_success "KytyPS5 setup revert finished."
+    echo -e "  ${BOLD}${YELLOW}Log out and back in, then reboot to apply.${RESET}\n"
+}
+
+show_revert_emulators_menu() {
+    print_banner
+    print_section "Revert BC-250 Emulators"
+    echo -e "  ${DIM}Undo the emulators repo, packages, and KytyPS5 system setup.${RESET}\n"
+    print_item "1" "Revert Repo"               "Remove [$BC250_EMU_REPO_NAME] from pacman.conf"
+    print_item "2" "Revert Lichii"             "Remove lichii"
+    print_item "3" "Revert Lichii BC-250 Fork" "Remove lichii-bc250"
+    print_item "4" "Revert KytyPS5-Native"     "Remove $EMU_KYTY_PKG"
+    print_item "5" "Revert KytyPS5 Setup"      "Kernel params, GPU helper service, render group"
+    echo ""
+    print_item "0" "Back" ""
+    echo ""
+    echo -e "  ${BOLD}${CYAN}═════════════════════════════════════════════════════════════════════${RESET}"
+}
+
+run_revert_emulators_menu() {
+    while true; do
+        show_revert_emulators_menu
+        read -rp "$(echo -e "  ${BOLD}${WHITE}Enter selection:${RESET} ")" rem_choice
+
+        case "${rem_choice^^}" in
+            1) run_revert_bc250_emu_repo;     press_enter ;;
+            2) run_revert_emu_lichii;         press_enter ;;
+            3) run_revert_emu_lichii_bc250;   press_enter ;;
+            4) run_revert_emu_kytyps5;        press_enter ;;
+            5) run_revert_kytyps5_setup;      press_enter ;;
+            0) return 0 ;;
+            *)
+                print_error "Invalid selection: '$rem_choice'"
+                sleep 1
+                ;;
+        esac
+    done
+}
+
 show_mastag_repo_menu() {
     print_banner
     print_section "MastaG's Repo (linux-cachyos-bc250)"
@@ -1355,6 +1973,9 @@ show_mastag_repo_menu() {
     print_section "GPU Governor Patch"
     print_item "8" "Patch GPU Governor for Modified BIOS" "Switches usage & frequency control from SMU to kernel-reported values"
     echo ""
+    print_section "Emulators"
+    print_item "9" "BC-250 Emulators"                   "Lichii, Lichii BC-250, KytyPS5 — submenu"
+    echo ""
     print_item "0" "Back" ""
     echo ""
     echo -e "  ${BOLD}${CYAN}═════════════════════════════════════════════════════════════════════${RESET}"
@@ -1374,6 +1995,7 @@ run_mastag_repo_menu() {
             6) run_install_bc250_dual_audio;               press_enter ;;
             7) run_install_bc250_cec;                      press_enter ;;
             8) run_patch_bc250_gpu_config_modified_bios;   press_enter ;;
+            9) run_emulators_menu ;;
             0) return 0 ;;
             *)
                 print_error "Invalid selection: '$mr_choice'"
@@ -1674,6 +2296,7 @@ show_revert_mastag_repo_menu() {
     print_item "6" "Revert 8-Core Metrics Fix"          "Remove amdgpu.cs_legacy_8core_metrics kernel param"
     print_item "7" "Revert bc250-dual-audio"            "5.1 surround audio support"
     print_item "8" "Revert bc250-cec"                   "BC-250 CEC patches"
+    print_item "9" "Revert BC-250 Emulators"            "Repo, packages, KytyPS5 setup — submenu"
     echo ""
     print_item "0" "Back" ""
     echo ""
@@ -1694,6 +2317,7 @@ run_revert_mastag_repo_menu() {
             6) run_revert_cs_legacy_8core_metrics;   press_enter ;;
             7) run_revert_bc250_dual_audio;          press_enter ;;
             8) run_revert_bc250_cec;                 press_enter ;;
+            9) run_revert_emulators_menu ;;
             0) return 0 ;;
             *)
                 print_error "Invalid selection: '$rmr_choice'"
@@ -5860,6 +6484,7 @@ show_revert_menu() {
     echo ""
     print_section "Additional Tools"
     print_item  "15" "Revert DolphinBar"       "Remove DolphinBar udev rules"
+    print_item  "16" "Revert BC-250 VA-API Driver" "Run the project's uninstaller, remove cached source"
     echo ""
     print_item  "0"  "Back"                    ""
     echo ""
@@ -5887,6 +6512,7 @@ run_revert_menu() {
             13) run_revert_scx_default_scheduler; press_enter ;;
             14) run_revert_mastag_repo_menu ;;
             15) run_revert_dolphinbar;          press_enter ;;
+            16) run_revert_bc250_va_driver;     press_enter ;;
             0) return ;;
             *)
                 print_error "Invalid selection: '$rev_choice'"
@@ -6042,6 +6668,159 @@ run_install_protonup_qt() {
     fi
 }
 
+BC250_VCN_REPO_URL="https://github.com/simpmix/bc250-encoding-decoding-fix.git"
+
+# VA-API software video encoder (Vulkan compute), built from source. The
+# audio-fix DKMS module bundled in the same repo is a separate, independent
+# component and is deliberately NOT installed by this task.
+run_install_bc250_va_driver() {
+    print_step "AT-6" "Install BC-250 VA-API Video Driver"
+
+    if ! confirm "Build and install the BC-250 VA-API video driver from source?"; then
+        print_info "Cancelled."
+        return 0
+    fi
+
+    local user_home
+    user_home="$(getent passwd "$REAL_USER" | cut -d: -f6)"
+    local build_dir="$user_home/.cache/bc250-toolkit/bc250-encoding-decoding-fix"
+
+    print_info "Cloning bc250-encoding-decoding-fix as $REAL_USER..."
+    sudo -u "$REAL_USER" mkdir -p "$(dirname "$build_dir")"
+    if [[ -d "$build_dir" ]]; then
+        print_info "Directory already exists — pulling latest changes..."
+        sudo -u "$REAL_USER" git -C "$build_dir" pull || { print_error "Failed to pull repository."; return 1; }
+    else
+        sudo -u "$REAL_USER" git clone "$BC250_VCN_REPO_URL" "$build_dir" || { print_error "Failed to clone repository."; return 1; }
+    fi
+
+    print_info "Running build_and_install.sh (builds and installs the driver; per upstream, run as root)..."
+    if ! bash -c "cd '$build_dir' && chmod +x build_and_install.sh tools/*.sh 2>/dev/null; ./build_and_install.sh"; then
+        print_error "build_and_install.sh failed — check the output above."
+        return 1
+    fi
+
+    print_success "BC-250 VA-API video driver installed."
+    echo -e "  ${DIM}Verify with: $build_dir/tools/bc250_diagnose.sh${RESET}"
+    echo -e "  ${DIM}Test with:   LIBVA_DRIVER_NAME=bc250 vainfo${RESET}\n"
+}
+
+# The upstream installer picks its DRI directory from a candidate list
+# (/usr/local/lib64/dri on some systems, others elsewhere), so removal is
+# delegated to the project's own tools/bc250_uninstall.sh rather than
+# guessing paths here. The cached source is only deleted after the
+# uninstaller succeeds, so a failed run can be retried.
+run_revert_bc250_va_driver() {
+    print_step "R-16" "Revert BC-250 VA-API Video Driver"
+
+    local user_home
+    user_home="$(getent passwd "$REAL_USER" | cut -d: -f6)"
+    local build_dir="$user_home/.cache/bc250-toolkit/bc250-encoding-decoding-fix"
+    local uninstaller="$build_dir/tools/bc250_uninstall.sh"
+
+    if [[ ! -d "$build_dir" ]]; then
+        print_info "No cached source at $build_dir — nothing to run."
+        print_info "If the driver is still installed, re-run Install BC-250 VA-API Driver first so the uninstaller is available."
+        return 0
+    fi
+
+    if [[ ! -f "$uninstaller" ]]; then
+        print_error "$uninstaller not found in the cached source."
+        print_error "Check $build_dir/tools/ for the project's uninstall script."
+        return 1
+    fi
+
+    if ! confirm "Run the project's uninstaller (bc250_uninstall.sh) and remove the cached source?"; then
+        print_info "Cancelled."
+        return 0
+    fi
+
+    if ! bash "$uninstaller"; then
+        print_error "bc250_uninstall.sh reported a failure — leaving $build_dir in place so you can retry."
+        return 1
+    fi
+
+    print_info "Removing cached source at $build_dir..."
+    rm -rf "$build_dir"
+    print_success "BC-250 VA-API video driver removed."
+}
+
+# HelixSR runs NVIDIA's DLSS network as an FSR 3.1 replacement for D3D12 games
+# under Proton. It ships as a closed-source zip on GitHub releases. The
+# release's helixsr-setup.sh is interactive (finds Steam games, asks per game,
+# offers to download NVIDIA's DLSS DLL) and is meant to run as the normal user:
+# it uses $HOME for the Steam library, a portable Python and a wine prefix, and
+# calls sudo itself only to install python-numpy. So every step here runs as
+# $REAL_USER, never root.
+#
+# The latest tag comes from the github.com /releases/latest redirect (no API,
+# so no unauthenticated rate limit). The asset is assumed to be named
+# HelixSR-<version>.zip, which holds for 1.8.1. The extracted folder is kept:
+# re-running its helixsr-setup.sh adds or removes games, and
+# helixsr-uninstall.sh lives there. Each version extracts into its own folder,
+# as upstream advises for updates.
+run_install_helixsr() {
+    print_step "AT-7" "Install HelixSR"
+
+    local repo="https://github.com/lonewolf0622/HelixSR"
+
+    if ! command -v bsdtar >/dev/null 2>&1; then
+        print_error "bsdtar not found (part of libarchive) — needed to extract the release."
+        return 1
+    fi
+
+    local user_home dest_root
+    user_home="$(getent passwd "$REAL_USER" | cut -d: -f6)"
+    dest_root="$user_home/HelixSR"
+
+    print_info "Finding the latest HelixSR release..."
+    local final tag ver
+    final="$(curl -sIL -o /dev/null -w '%{url_effective}' "$repo/releases/latest" || true)"
+    if [[ "$final" != */releases/tag/* ]]; then
+        print_error "Could not determine the latest release (got: ${final:-nothing}) — check your network."
+        return 1
+    fi
+    tag="${final##*/}"
+    ver="${tag#v}"
+    print_info "Latest release: $tag"
+
+    local release_dir="$dest_root/HelixSR-$ver"
+    if [[ -f "$release_dir/helixsr-setup.sh" ]]; then
+        print_info "HelixSR $ver is already downloaded at $release_dir — skipping download."
+    else
+        local zip="$dest_root/HelixSR-$ver.zip"
+        local url="$repo/releases/download/$tag/HelixSR-$ver.zip"
+        sudo -u "$REAL_USER" mkdir -p "$dest_root"
+        print_info "Downloading HelixSR-$ver.zip..."
+        if ! sudo -u "$REAL_USER" curl -fL --retry 3 -o "$zip" "$url"; then
+            print_error "Failed to download $url"
+            sudo -u "$REAL_USER" rm -f "$zip"
+            return 1
+        fi
+        print_info "Extracting to $dest_root..."
+        if ! sudo -u "$REAL_USER" bsdtar -xf "$zip" -C "$dest_root"; then
+            print_error "Failed to extract $zip"
+            return 1
+        fi
+        sudo -u "$REAL_USER" rm -f "$zip"
+        if [[ ! -f "$release_dir/helixsr-setup.sh" ]]; then
+            print_error "helixsr-setup.sh not found in $release_dir after extracting — the release layout may have changed."
+            return 1
+        fi
+    fi
+    sudo -u "$REAL_USER" chmod +x "$release_dir"/helixsr-*.sh
+
+    print_info "Launching HelixSR setup as $REAL_USER (interactive — answer its prompts)..."
+    if ! sudo -H -u "$REAL_USER" bash -c "cd '$release_dir' && ./helixsr-setup.sh"; then
+        print_error "helixsr-setup.sh exited with an error — check the output above."
+        return 1
+    fi
+
+    print_success "HelixSR setup finished."
+    echo -e "  ${DIM}Add or remove games later: $release_dir/helixsr-setup.sh${RESET}"
+    echo -e "  ${DIM}Uninstall:                 $release_dir/helixsr-uninstall.sh${RESET}\n"
+}
+
 show_experimental_menu() {
     print_banner
     print_section "Additional Tools"
@@ -6051,6 +6830,8 @@ show_experimental_menu() {
     print_item  "3"  "Install Decky"       "Install the Decky plugin loader"
     print_item  "4"  "Install EmuDeck"     "Install the EmuDeck emulation suite"
     print_item  "5"  "Install ProtonUp-Qt" "Manage Proton and Wine versions"
+    print_item  "6"  "Install BC-250 VA-API Driver" "Software H.264 encode via GPU compute shaders"
+    print_item  "7"  "Install HelixSR (DLSS)" "DLSS upscaling for D3D12 games via Proton"
     echo ""
     print_item  "0"  "Back"               ""
     echo ""
@@ -6068,6 +6849,8 @@ run_experimental_menu() {
             3) run_install_decky;         press_enter ;;
             4) run_install_emudeck;       press_enter ;;
             5) run_install_protonup_qt;   press_enter ;;
+            6) run_install_bc250_va_driver; press_enter ;;
+            7) run_install_helixsr;         press_enter ;;
             0) return 0 ;;
             *)
                 print_error "Invalid selection: '$exp_choice'"
